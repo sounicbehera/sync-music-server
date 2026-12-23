@@ -1,0 +1,462 @@
+import http from "http";
+import { randomUUID } from "crypto";
+import express from "express";
+import cors from "cors";
+import { Server } from "socket.io";
+
+const PORT = process.env.PORT || 3001;
+const ALLOWED_USERS = new Set(["Sounic", "Swayam"]);
+const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: "*",
+    methods: ["GET", "POST"]
+  }
+});
+
+const roomState = {
+  videoId: "dQw4w9WgXcQ",
+  status: "PAUSED",
+  playbackPosition: 0,
+  lastUpdatedAt: Date.now(),
+  queue: []
+};
+
+const activeUsers = new Map();
+
+function getCurrentPosition() {
+  if (roomState.status === "PLAYING") {
+    return roomState.playbackPosition + Math.max(0, (Date.now() - roomState.lastUpdatedAt) / 1000);
+  }
+  return roomState.playbackPosition;
+}
+
+function getPresence() {
+  const online = new Set(activeUsers.values());
+  return {
+    Sounic: online.has("Sounic"),
+    Swayam: online.has("Swayam")
+  };
+}
+
+function getSyncPayload(extra = {}) {
+  return {
+    videoId: roomState.videoId,
+    status: roomState.status,
+    playbackPosition: roomState.playbackPosition,
+    lastUpdatedAt: roomState.lastUpdatedAt,
+    queue: roomState.queue,
+    serverTime: Date.now(),
+    ...extra
+  };
+}
+
+function extractVideoId(input) {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (VIDEO_ID_REGEX.test(trimmed)) return trimmed;
+  try {
+    const url = new URL(trimmed);
+    const host = url.hostname.replace(/^www\./, "");
+    if (host === "youtu.be") {
+      const id = url.pathname.slice(1).split("/")[0];
+      return VIDEO_ID_REGEX.test(id) ? id : null;
+    }
+    if (host.endsWith("youtube.com")) {
+      const v = url.searchParams.get("v");
+      if (v && VIDEO_ID_REGEX.test(v)) return v;
+      const parts = url.pathname.split("/").filter(Boolean);
+      const markerIndex = parts.findIndex((p) => p === "embed" || p === "shorts" || p === "live");
+      if (markerIndex !== -1 && parts[markerIndex + 1] && VIDEO_ID_REGEX.test(parts[markerIndex + 1])) {
+        return parts[markerIndex + 1];
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function fetchVideoTitle(videoId) {
+  try {
+    const endpoint = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
+    const response = await fetch(endpoint, { signal: AbortSignal.timeout(4000) });
+    if (!response.ok) return null;
+    const data = await response.json();
+    return typeof data.title === "string" && data.title.trim() ? data.title.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readText(node) {
+  if (!node) return "";
+  if (typeof node.simpleText === "string") return node.simpleText;
+  if (Array.isArray(node.runs)) return node.runs.map((r) => r.text || "").join("");
+  return "";
+}
+
+function extractJsonAfterMarker(html, marker) {
+  const startMarker = html.indexOf(marker);
+  if (startMarker === -1) return null;
+  const startBrace = html.indexOf("{", startMarker + marker.length);
+  if (startBrace === -1) return null;
+
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+
+  for (let i = startBrace; i < html.length; i += 1) {
+    const ch = html[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return JSON.parse(html.slice(startBrace, i + 1));
+      }
+    }
+  }
+  return null;
+}
+
+function collectVideoRenderers(node, output, seen) {
+  if (!node || typeof node !== "object" || output.length >= 8) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectVideoRenderers(item, output, seen);
+      if (output.length >= 8) return;
+    }
+    return;
+  }
+  if (node.videoRenderer) {
+    const vr = node.videoRenderer;
+    const videoId = vr.videoId;
+    if (VIDEO_ID_REGEX.test(videoId) && !seen.has(videoId)) {
+      seen.add(videoId);
+      const title = readText(vr.title).trim();
+      if (title) {
+        const channel = readText(vr.ownerText || vr.longBylineText || vr.shortBylineText).trim();
+        const duration = readText(vr.lengthText).trim() || "LIVE";
+        const thumbs = vr.thumbnail?.thumbnails;
+        const thumbnail =
+          (Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1].url : null) ||
+          `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
+        output.push({ videoId, title, channel, duration, thumbnail });
+      }
+    }
+    return;
+  }
+  for (const key of Object.keys(node)) {
+    collectVideoRenderers(node[key], output, seen);
+    if (output.length >= 8) return;
+  }
+}
+
+async function searchYouTubeWithApiKey(query, apiKey) {
+  const url = new URL("https://www.googleapis.com/youtube/v3/search");
+  url.searchParams.set("part", "snippet");
+  url.searchParams.set("type", "video");
+  url.searchParams.set("maxResults", "8");
+  url.searchParams.set("q", query);
+  url.searchParams.set("key", apiKey);
+
+  const response = await fetch(url, { signal: AbortSignal.timeout(6000) });
+  if (!response.ok) {
+    throw new Error(`YouTube API responded with ${response.status}`);
+  }
+  const data = await response.json();
+  if (!Array.isArray(data.items)) return [];
+  return data.items
+    .map((item) => {
+      const videoId = item.id?.videoId;
+      if (!VIDEO_ID_REGEX.test(videoId)) return null;
+      return {
+        videoId,
+        title: item.snippet?.title || `YouTube (${videoId})`,
+        channel: item.snippet?.channelTitle || "",
+        duration: "",
+        thumbnail:
+          item.snippet?.thumbnails?.medium?.url ||
+          item.snippet?.thumbnails?.default?.url ||
+          `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`
+      };
+    })
+    .filter(Boolean);
+}
+
+async function searchYouTube(query) {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  if (apiKey) {
+    return searchYouTubeWithApiKey(query, apiKey);
+  }
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=en&sp=EgIQAQ%3D%3D`;
+  const response = await fetch(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Accept-Language": "en-US,en;q=0.9"
+    },
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) {
+    throw new Error(`YouTube search responded with ${response.status}`);
+  }
+  const html = await response.text();
+  const data =
+    extractJsonAfterMarker(html, "var ytInitialData =") ||
+    extractJsonAfterMarker(html, 'window["ytInitialData"] =');
+  if (!data) {
+    throw new Error("Could not parse YouTube search response");
+  }
+  const results = [];
+  collectVideoRenderers(data, results, new Set());
+  return results;
+}
+
+function sanitizePosition(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.max(0, value);
+}
+
+function broadcastState(action, actor) {
+  io.emit("sync_state", getSyncPayload({ action, actor }));
+}
+
+function playNextFromQueue(actor) {
+  if (roomState.queue.length === 0) {
+    roomState.status = "PAUSED";
+    roomState.playbackPosition = getCurrentPosition();
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("pause", actor);
+    return;
+  }
+  const next = roomState.queue.shift();
+  roomState.videoId = next.videoId;
+  roomState.playbackPosition = 0;
+  roomState.status = "PLAYING";
+  roomState.lastUpdatedAt = Date.now();
+  broadcastState("change_video", actor);
+}
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    users: getPresence(),
+    videoId: roomState.videoId,
+    status: roomState.status
+  });
+});
+
+app.get("/api/search", async (req, res) => {
+  const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  if (!query) {
+    res.status(400).json({ error: "Search query is required." });
+    return;
+  }
+  try {
+    const results = await searchYouTube(query);
+    res.json({ results });
+  } catch (err) {
+    res.status(502).json({ error: err?.message || "Search failed." });
+  }
+});
+
+io.on("connection", (socket) => {
+  socket.emit("sync_state", getSyncPayload());
+  socket.emit("presence", getPresence());
+
+  socket.on("time_sync", (clientSentAt, callback) => {
+    if (typeof callback === "function") {
+      callback({
+        clientSentAt,
+        serverTime: Date.now()
+      });
+    }
+  });
+
+  socket.on("join", (payload = {}, callback) => {
+    const name = typeof payload.name === "string" ? payload.name.trim() : "";
+    if (!ALLOWED_USERS.has(name)) {
+      const error = { ok: false, message: "Only Sounic or Swayam can join." };
+      if (typeof callback === "function") callback(error);
+      socket.emit("join_error", error);
+      return;
+    }
+
+    const existingSocketId = [...activeUsers.entries()].find(
+      ([id, userName]) => userName === name && id !== socket.id
+    )?.[0];
+
+    if (existingSocketId) {
+      const error = { ok: false, message: `${name} is already connected.` };
+      if (typeof callback === "function") callback(error);
+      socket.emit("join_error", error);
+      return;
+    }
+
+    activeUsers.set(socket.id, name);
+    const result = { ok: true, name };
+    if (typeof callback === "function") callback(result);
+    socket.emit("joined", result);
+    socket.emit("sync_state", getSyncPayload());
+    io.emit("presence", getPresence());
+  });
+
+  socket.on("leave", () => {
+    if (activeUsers.delete(socket.id)) {
+      io.emit("presence", getPresence());
+    }
+  });
+
+  socket.on("play", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const position = sanitizePosition(payload.position);
+    roomState.playbackPosition = position !== null ? position : getCurrentPosition();
+    roomState.status = "PLAYING";
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("play", actor);
+  });
+
+  socket.on("pause", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const position = sanitizePosition(payload.position);
+    roomState.playbackPosition = position !== null ? position : getCurrentPosition();
+    roomState.status = "PAUSED";
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("pause", actor);
+  });
+
+  socket.on("seek", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const position = sanitizePosition(payload.position);
+    if (position === null) return;
+    roomState.playbackPosition = position;
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("seek", actor);
+  });
+
+  socket.on("change_video", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const videoId = extractVideoId(payload.videoId);
+    if (!videoId) return;
+    roomState.videoId = videoId;
+    roomState.playbackPosition = 0;
+    roomState.status = "PLAYING";
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("change_video", actor);
+  });
+
+  socket.on("queue_add", async (payload = {}, callback) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) {
+      if (typeof callback === "function") callback({ ok: false, message: "Join first." });
+      return;
+    }
+    const videoId = extractVideoId(payload.videoId);
+    if (!videoId) {
+      if (typeof callback === "function") callback({ ok: false, message: "Invalid YouTube URL or ID." });
+      return;
+    }
+    const providedTitle = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : null;
+    const title = providedTitle || (await fetchVideoTitle(videoId)) || `YouTube (${videoId})`;
+    const channel = typeof payload.channel === "string" ? payload.channel.trim() : "";
+    const duration = typeof payload.duration === "string" ? payload.duration.trim() : "";
+    const item = { id: randomUUID(), videoId, title, channel, duration };
+    roomState.queue.push(item);
+    io.emit("queue_updated", { queue: roomState.queue, action: "queue_add", actor, title });
+    if (typeof callback === "function") callback({ ok: true, item });
+  });
+
+  socket.on("queue_remove", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const index = Number.isInteger(payload.index) ? payload.index : -1;
+    if (index < 0 || index >= roomState.queue.length) return;
+    roomState.queue.splice(index, 1);
+    io.emit("queue_updated", { queue: roomState.queue, action: "queue_remove", actor });
+  });
+
+  socket.on("queue_reorder", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const fromIndex = Number.isInteger(payload.fromIndex) ? payload.fromIndex : -1;
+    const toIndex = Number.isInteger(payload.toIndex) ? payload.toIndex : -1;
+    const len = roomState.queue.length;
+    if (fromIndex < 0 || fromIndex >= len || toIndex < 0 || toIndex >= len || fromIndex === toIndex) {
+      return;
+    }
+    const [moved] = roomState.queue.splice(fromIndex, 1);
+    roomState.queue.splice(toIndex, 0, moved);
+    io.emit("queue_updated", { queue: roomState.queue, action: "queue_reorder", actor });
+  });
+
+  socket.on("queue_play_item", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const index = Number.isInteger(payload.index) ? payload.index : -1;
+    if (index < 0 || index >= roomState.queue.length) return;
+    const [item] = roomState.queue.splice(index, 1);
+    roomState.videoId = item.videoId;
+    roomState.playbackPosition = 0;
+    roomState.status = "PLAYING";
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("change_video", actor);
+  });
+
+  socket.on("queue_play_next", () => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    playNextFromQueue(actor);
+  });
+
+  socket.on("video_ended", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    if (payload.videoId !== roomState.videoId) return;
+    if (roomState.queue.length > 0) {
+      playNextFromQueue(actor);
+    } else {
+      roomState.status = "PAUSED";
+      roomState.playbackPosition = 0;
+      roomState.lastUpdatedAt = Date.now();
+      broadcastState("pause", actor);
+    }
+  });
+
+  socket.on("request_sync", () => {
+    socket.emit("sync_state", getSyncPayload());
+  });
+
+  socket.on("disconnect", () => {
+    if (activeUsers.delete(socket.id)) {
+      io.emit("presence", getPresence());
+    }
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`SyncMusic server listening on port ${PORT}`);
+});
