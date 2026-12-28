@@ -244,6 +244,63 @@ function broadcastState(action, actor) {
   io.emit("sync_state", getSyncPayload({ action, actor }));
 }
 
+function getPartnerSocketId(senderSocketId) {
+  for (const [id] of activeUsers.entries()) {
+    if (id !== senderSocketId) return id;
+  }
+  return null;
+}
+
+function emitToPartner(senderSocketId, event, payload) {
+  const partnerId = getPartnerSocketId(senderSocketId);
+  if (!partnerId) return false;
+  io.to(partnerId).emit(event, payload);
+  return true;
+}
+
+async function getIceConfig() {
+  const iceServers = [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" },
+    { urls: "stun:stun2.l.google.com:19302" },
+    { urls: "stun:stun.cloudflare.com:3478" }
+  ];
+  let hasTurn = false;
+
+  const meteredDomain = process.env.METERED_DOMAIN?.trim();
+  const meteredKey = process.env.METERED_API_KEY?.trim();
+  if (meteredDomain && meteredKey) {
+    try {
+      const response = await fetch(
+        `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`,
+        { signal: AbortSignal.timeout(4000) }
+      );
+      if (response.ok) {
+        const list = await response.json();
+        if (Array.isArray(list) && list.length > 0) {
+          iceServers.push(...list);
+          hasTurn = true;
+        }
+      }
+    } catch {
+      hasTurn = false;
+    }
+  }
+
+  const turnUrls = process.env.TURN_URL
+    ? process.env.TURN_URL.split(",").map((u) => u.trim()).filter(Boolean)
+    : [];
+  if (turnUrls.length > 0) {
+    const entry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
+    if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME;
+    if (process.env.TURN_CREDENTIAL) entry.credential = process.env.TURN_CREDENTIAL;
+    iceServers.push(entry);
+    hasTurn = true;
+  }
+
+  return { iceServers, hasTurn };
+}
+
 function playNextFromQueue(actor) {
   if (roomState.queue.length === 0) {
     roomState.status = "PAUSED";
@@ -281,6 +338,11 @@ app.get("/api/search", async (req, res) => {
   } catch (err) {
     res.status(502).json({ error: err?.message || "Search failed." });
   }
+});
+
+app.get("/api/ice-servers", async (_req, res) => {
+  const config = await getIceConfig();
+  res.json(config);
 });
 
 io.on("connection", (socket) => {
@@ -494,37 +556,47 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("call_request", (payload = {}) => {
+  socket.on("call_request", (payload = {}, callback) => {
     const actor = activeUsers.get(socket.id) || null;
-    if (!actor) return;
-    socket.broadcast.emit("call_request", {
+    if (!actor) {
+      if (typeof callback === "function") callback({ ok: false, message: "Join first." });
+      return;
+    }
+    const delivered = emitToPartner(socket.id, "call_request", {
       from: actor,
       video: Boolean(payload.video)
     });
+    if (!delivered) {
+      const error = { ok: false, message: "Partner is offline." };
+      if (typeof callback === "function") callback(error);
+      socket.emit("call_unavailable", error);
+      return;
+    }
+    if (typeof callback === "function") callback({ ok: true });
   });
 
   socket.on("call_accept", () => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor) return;
-    socket.broadcast.emit("call_accept", { from: actor });
+    emitToPartner(socket.id, "call_accept", { from: actor });
   });
 
   socket.on("call_decline", () => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor) return;
-    socket.broadcast.emit("call_decline", { from: actor });
+    emitToPartner(socket.id, "call_decline", { from: actor });
   });
 
   socket.on("call_end", () => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor) return;
-    socket.broadcast.emit("call_end", { from: actor });
+    emitToPartner(socket.id, "call_end", { from: actor });
   });
 
   socket.on("call_media_state", (payload = {}) => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor) return;
-    socket.broadcast.emit("call_media_state", {
+    emitToPartner(socket.id, "call_media_state", {
       from: actor,
       micMuted: Boolean(payload.micMuted),
       camOff: Boolean(payload.camOff)
@@ -534,7 +606,7 @@ io.on("connection", (socket) => {
   socket.on("webrtc_offer", (payload = {}) => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor || !payload.sdp) return;
-    socket.broadcast.emit("webrtc_offer", {
+    emitToPartner(socket.id, "webrtc_offer", {
       from: actor,
       sdp: payload.sdp
     });
@@ -543,7 +615,7 @@ io.on("connection", (socket) => {
   socket.on("webrtc_answer", (payload = {}) => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor || !payload.sdp) return;
-    socket.broadcast.emit("webrtc_answer", {
+    emitToPartner(socket.id, "webrtc_answer", {
       from: actor,
       sdp: payload.sdp
     });
@@ -552,7 +624,7 @@ io.on("connection", (socket) => {
   socket.on("webrtc_ice", (payload = {}) => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor || !payload.candidate) return;
-    socket.broadcast.emit("webrtc_ice", {
+    emitToPartner(socket.id, "webrtc_ice", {
       from: actor,
       candidate: payload.candidate
     });
