@@ -258,60 +258,26 @@ function emitToPartner(senderSocketId, event, payload) {
   return true;
 }
 
-async function getIceConfig() {
-  const iceServers = [
-    { urls: "stun:stun.l.google.com:19302" },
-    { urls: "stun:stun1.l.google.com:19302" },
-    { urls: "stun:stun2.l.google.com:19302" },
-    { urls: "stun:stun.cloudflare.com:3478" }
-  ];
-  let hasTurn = false;
-  let turnStatus = "missing_env";
+function getIceConfig() {
+  const stunOnly = [{ urls: "stun:stun.relay.metered.ca:80" }];
+  const username = process.env.TURN_USERNAME?.trim();
+  const credential = process.env.TURN_CREDENTIAL?.trim();
 
-  const rawMeteredDomain = process.env.METERED_DOMAIN?.trim() || "";
-  const meteredDomain = rawMeteredDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-  const meteredKey = process.env.METERED_API_KEY?.trim();
-  if (meteredDomain && meteredKey) {
-    try {
-      const response = await fetch(
-        `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`,
-        { signal: AbortSignal.timeout(5000) }
-      );
-      if (response.ok) {
-        const list = await response.json();
-        if (Array.isArray(list) && list.length > 0) {
-          iceServers.push(...list);
-          hasTurn = true;
-          turnStatus = "metered_ok";
-        } else {
-          turnStatus = "metered_empty";
-        }
-      } else {
-        turnStatus = `metered_http_${response.status}`;
-      }
-    } catch {
-      hasTurn = false;
-      turnStatus = "metered_fetch_error";
-    }
-  } else if (meteredDomain || meteredKey) {
-    turnStatus = meteredDomain ? "missing_metered_api_key" : "missing_metered_domain";
+  if (!username || !credential) {
+    console.warn("TURN_USERNAME or TURN_CREDENTIAL missing; falling back to STUN only.");
+    return { iceServers: stunOnly, hasTurn: false };
   }
 
-  const turnUrls = process.env.TURN_URL
-    ? process.env.TURN_URL.split(",").map((u) => u.trim()).filter(Boolean)
-    : [];
-  if (turnUrls.length > 0) {
-    const entry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
-    const turnUser = process.env.TURN_USERNAME?.trim();
-    const turnCred = process.env.TURN_CREDENTIAL?.trim();
-    if (turnUser) entry.username = turnUser;
-    if (turnCred) entry.credential = turnCred;
-    iceServers.push(entry);
-    hasTurn = true;
-    turnStatus = "turn_url_ok";
-  }
-
-  return { iceServers, hasTurn, turnStatus };
+  return {
+    iceServers: [
+      { urls: "stun:stun.relay.metered.ca:80" },
+      { urls: "turn:global.relay.metered.ca:80", username, credential },
+      { urls: "turn:global.relay.metered.ca:80?transport=tcp", username, credential },
+      { urls: "turn:global.relay.metered.ca:443", username, credential },
+      { urls: "turns:global.relay.metered.ca:443?transport=tcp", username, credential }
+    ],
+    hasTurn: true
+  };
 }
 
 function playNextFromQueue(actor) {
@@ -357,9 +323,8 @@ app.get("/api/search", async (req, res) => {
   }
 });
 
-app.get("/api/ice-servers", async (_req, res) => {
-  const config = await getIceConfig();
-  res.json(config);
+app.get("/api/ice-servers", (_req, res) => {
+  res.json(getIceConfig());
 });
 
 io.on("connection", (socket) => {
