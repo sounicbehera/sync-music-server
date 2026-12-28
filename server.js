@@ -267,13 +267,14 @@ async function getIceConfig() {
   ];
   let hasTurn = false;
 
-  const meteredDomain = process.env.METERED_DOMAIN?.trim();
+  const rawMeteredDomain = process.env.METERED_DOMAIN?.trim() || "";
+  const meteredDomain = rawMeteredDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   const meteredKey = process.env.METERED_API_KEY?.trim();
   if (meteredDomain && meteredKey) {
     try {
       const response = await fetch(
         `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredKey)}`,
-        { signal: AbortSignal.timeout(4000) }
+        { signal: AbortSignal.timeout(5000) }
       );
       if (response.ok) {
         const list = await response.json();
@@ -292,8 +293,10 @@ async function getIceConfig() {
     : [];
   if (turnUrls.length > 0) {
     const entry = { urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls };
-    if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME;
-    if (process.env.TURN_CREDENTIAL) entry.credential = process.env.TURN_CREDENTIAL;
+    const turnUser = process.env.TURN_USERNAME?.trim();
+    const turnCred = process.env.TURN_CREDENTIAL?.trim();
+    if (turnUser) entry.username = turnUser;
+    if (turnCred) entry.credential = turnCred;
     iceServers.push(entry);
     hasTurn = true;
   }
