@@ -266,6 +266,7 @@ async function getIceConfig() {
     { urls: "stun:stun.cloudflare.com:3478" }
   ];
   let hasTurn = false;
+  let turnStatus = "missing_env";
 
   const rawMeteredDomain = process.env.METERED_DOMAIN?.trim() || "";
   const meteredDomain = rawMeteredDomain.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
@@ -281,11 +282,19 @@ async function getIceConfig() {
         if (Array.isArray(list) && list.length > 0) {
           iceServers.push(...list);
           hasTurn = true;
+          turnStatus = "metered_ok";
+        } else {
+          turnStatus = "metered_empty";
         }
+      } else {
+        turnStatus = `metered_http_${response.status}`;
       }
     } catch {
       hasTurn = false;
+      turnStatus = "metered_fetch_error";
     }
+  } else if (meteredDomain || meteredKey) {
+    turnStatus = meteredDomain ? "missing_metered_api_key" : "missing_metered_domain";
   }
 
   const turnUrls = process.env.TURN_URL
@@ -299,9 +308,10 @@ async function getIceConfig() {
     if (turnCred) entry.credential = turnCred;
     iceServers.push(entry);
     hasTurn = true;
+    turnStatus = "turn_url_ok";
   }
 
-  return { iceServers, hasTurn };
+  return { iceServers, hasTurn, turnStatus };
 }
 
 function playNextFromQueue(actor) {
