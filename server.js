@@ -4,7 +4,7 @@ import express from "express";
 import cors from "cors";
 import { Server } from "socket.io";
 
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT) || 3001;
 const ALLOWED_USERS = new Set(["Sounic", "Swayam"]);
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
 const MAX_CHAT_HISTORY = 100;
@@ -319,6 +319,10 @@ function playNextFromQueue(actor) {
   roomState.lastUpdatedAt = Date.now();
   broadcastState("change_video", actor);
 }
+
+app.get("/", (_req, res) => {
+  res.json({ ok: true, service: "syncmusic-server" });
+});
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -643,6 +647,6 @@ io.on("connection", (socket) => {
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`SyncMusic server listening on port ${PORT}`);
+server.listen(PORT, "0.0.0.0", () => {
+  console.log(`SyncMusic server listening on 0.0.0.0:${PORT}`);
 });
