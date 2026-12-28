@@ -7,6 +7,8 @@ import { Server } from "socket.io";
 const PORT = process.env.PORT || 3001;
 const ALLOWED_USERS = new Set(["Sounic", "Swayam"]);
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+const MAX_CHAT_HISTORY = 100;
+const MAX_CHAT_LENGTH = 500;
 
 const app = express();
 app.use(cors());
@@ -29,6 +31,7 @@ const roomState = {
 };
 
 const activeUsers = new Map();
+const chatHistory = [];
 
 function getCurrentPosition() {
   if (roomState.status === "PLAYING") {
@@ -283,6 +286,7 @@ app.get("/api/search", async (req, res) => {
 io.on("connection", (socket) => {
   socket.emit("sync_state", getSyncPayload());
   socket.emit("presence", getPresence());
+  socket.emit("chat_history", chatHistory);
 
   socket.on("time_sync", (clientSentAt, callback) => {
     if (typeof callback === "function") {
@@ -318,11 +322,15 @@ io.on("connection", (socket) => {
     if (typeof callback === "function") callback(result);
     socket.emit("joined", result);
     socket.emit("sync_state", getSyncPayload());
+    socket.emit("chat_history", chatHistory);
     io.emit("presence", getPresence());
   });
 
   socket.on("leave", () => {
+    const actor = activeUsers.get(socket.id);
     if (activeUsers.delete(socket.id)) {
+      socket.broadcast.emit("chat_typing", { user: actor, isTyping: false });
+      socket.broadcast.emit("call_end", { from: actor });
       io.emit("presence", getPresence());
     }
   });
@@ -450,8 +458,111 @@ io.on("connection", (socket) => {
     socket.emit("sync_state", getSyncPayload());
   });
 
+  socket.on("chat_message", (payload = {}, callback) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) {
+      if (typeof callback === "function") callback({ ok: false, message: "Join first." });
+      return;
+    }
+    const rawText = typeof payload.text === "string" ? payload.text.trim() : "";
+    if (!rawText) {
+      if (typeof callback === "function") callback({ ok: false, message: "Message cannot be empty." });
+      return;
+    }
+    const text = rawText.slice(0, MAX_CHAT_LENGTH);
+    const message = {
+      id: randomUUID(),
+      sender: actor,
+      text,
+      timestamp: Date.now()
+    };
+    chatHistory.push(message);
+    if (chatHistory.length > MAX_CHAT_HISTORY) {
+      chatHistory.shift();
+    }
+    io.emit("chat_message", message);
+    socket.broadcast.emit("chat_typing", { user: actor, isTyping: false });
+    if (typeof callback === "function") callback({ ok: true, message });
+  });
+
+  socket.on("chat_typing", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    socket.broadcast.emit("chat_typing", {
+      user: actor,
+      isTyping: Boolean(payload.isTyping)
+    });
+  });
+
+  socket.on("call_request", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    socket.broadcast.emit("call_request", {
+      from: actor,
+      video: Boolean(payload.video)
+    });
+  });
+
+  socket.on("call_accept", () => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    socket.broadcast.emit("call_accept", { from: actor });
+  });
+
+  socket.on("call_decline", () => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    socket.broadcast.emit("call_decline", { from: actor });
+  });
+
+  socket.on("call_end", () => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    socket.broadcast.emit("call_end", { from: actor });
+  });
+
+  socket.on("call_media_state", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    socket.broadcast.emit("call_media_state", {
+      from: actor,
+      micMuted: Boolean(payload.micMuted),
+      camOff: Boolean(payload.camOff)
+    });
+  });
+
+  socket.on("webrtc_offer", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor || !payload.sdp) return;
+    socket.broadcast.emit("webrtc_offer", {
+      from: actor,
+      sdp: payload.sdp
+    });
+  });
+
+  socket.on("webrtc_answer", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor || !payload.sdp) return;
+    socket.broadcast.emit("webrtc_answer", {
+      from: actor,
+      sdp: payload.sdp
+    });
+  });
+
+  socket.on("webrtc_ice", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor || !payload.candidate) return;
+    socket.broadcast.emit("webrtc_ice", {
+      from: actor,
+      candidate: payload.candidate
+    });
+  });
+
   socket.on("disconnect", () => {
+    const actor = activeUsers.get(socket.id);
     if (activeUsers.delete(socket.id)) {
+      socket.broadcast.emit("chat_typing", { user: actor, isTyping: false });
+      socket.broadcast.emit("call_end", { from: actor });
       io.emit("presence", getPresence());
     }
   });
