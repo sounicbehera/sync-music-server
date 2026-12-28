@@ -23,7 +23,10 @@ const io = new Server(server, {
 });
 
 const roomState = {
+  mode: "youtube",
   videoId: "dQw4w9WgXcQ",
+  embedUrl: null,
+  embedTitle: "",
   status: "PAUSED",
   playbackPosition: 0,
   lastUpdatedAt: Date.now(),
@@ -50,7 +53,10 @@ function getPresence() {
 
 function getSyncPayload(extra = {}) {
   return {
+    mode: roomState.mode,
     videoId: roomState.videoId,
+    embedUrl: roomState.embedUrl,
+    embedTitle: roomState.embedTitle,
     status: roomState.status,
     playbackPosition: roomState.playbackPosition,
     lastUpdatedAt: roomState.lastUpdatedAt,
@@ -58,6 +64,78 @@ function getSyncPayload(extra = {}) {
     serverTime: Date.now(),
     ...extra
   };
+}
+
+function decodeHtmlEntities(value) {
+  return value
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">");
+}
+
+function parseEmbedInput(input) {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  let candidateUrl = trimmed;
+  let title = "";
+
+  if (/<iframe\b/i.test(trimmed)) {
+    const srcMatch = trimmed.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+    if (!srcMatch) return null;
+    candidateUrl = decodeHtmlEntities((srcMatch[1] || srcMatch[2] || srcMatch[3] || "").trim());
+    const titleMatch = trimmed.match(/\btitle\s*=\s*(?:"([^"]+)"|'([^']+)')/i);
+    if (titleMatch) {
+      title = decodeHtmlEntities((titleMatch[1] || titleMatch[2] || "").trim());
+    }
+  }
+
+  const ytId = extractVideoId(candidateUrl);
+  if (ytId) {
+    return { mode: "youtube", videoId: ytId, title };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(candidateUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return null;
+  }
+
+  const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+  if (host === "vimeo.com" || host === "player.vimeo.com") {
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    let vimeoId = "";
+    let privacyHash = parsed.searchParams.get("h") || "";
+
+    if (host === "player.vimeo.com" && parts[0] === "video" && /^\d+$/.test(parts[1] || "")) {
+      vimeoId = parts[1];
+    } else if (/^\d+$/.test(parts[0] || "")) {
+      vimeoId = parts[0];
+      if (!privacyHash && parts[1] && /^[a-zA-Z0-9]+$/.test(parts[1])) {
+        privacyHash = parts[1];
+      }
+    }
+
+    if (vimeoId) {
+      const playerUrl = new URL(`https://player.vimeo.com/video/${vimeoId}`);
+      if (privacyHash) playerUrl.searchParams.set("h", privacyHash);
+      playerUrl.searchParams.set("title", "0");
+      playerUrl.searchParams.set("byline", "0");
+      playerUrl.searchParams.set("portrait", "0");
+      playerUrl.searchParams.set("autopause", "0");
+      return { mode: "vimeo", embedUrl: playerUrl.toString(), vimeoId, title };
+    }
+  }
+
+  return { mode: "embed", embedUrl: parsed.toString(), title };
 }
 
 function extractVideoId(input) {
@@ -289,7 +367,10 @@ function playNextFromQueue(actor) {
     return;
   }
   const next = roomState.queue.shift();
+  roomState.mode = "youtube";
   roomState.videoId = next.videoId;
+  roomState.embedUrl = null;
+  roomState.embedTitle = "";
   roomState.playbackPosition = 0;
   roomState.status = "PLAYING";
   roomState.lastUpdatedAt = Date.now();
@@ -414,11 +495,63 @@ io.on("connection", (socket) => {
     if (!actor) return;
     const videoId = extractVideoId(payload.videoId);
     if (!videoId) return;
+    roomState.mode = "youtube";
     roomState.videoId = videoId;
+    roomState.embedUrl = null;
+    roomState.embedTitle = "";
     roomState.playbackPosition = 0;
     roomState.status = "PLAYING";
     roomState.lastUpdatedAt = Date.now();
     broadcastState("change_video", actor);
+  });
+
+  socket.on("change_embed", (payload = {}, callback) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) {
+      if (typeof callback === "function") callback({ ok: false, message: "Join first." });
+      return;
+    }
+    const parsed = parseEmbedInput(payload.input || payload.url);
+    if (!parsed) {
+      if (typeof callback === "function") {
+        callback({ ok: false, message: "Paste a valid HTTPS URL, Vimeo link, or iframe embed code." });
+      }
+      return;
+    }
+
+    if (parsed.mode === "youtube") {
+      roomState.mode = "youtube";
+      roomState.videoId = parsed.videoId;
+      roomState.embedUrl = null;
+      roomState.embedTitle = "";
+      roomState.playbackPosition = 0;
+      roomState.status = "PLAYING";
+      roomState.lastUpdatedAt = Date.now();
+      broadcastState("change_video", actor);
+      if (typeof callback === "function") callback({ ok: true, mode: "youtube" });
+      return;
+    }
+
+    const customTitle = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "";
+    roomState.mode = parsed.mode;
+    roomState.embedUrl = parsed.embedUrl;
+    roomState.embedTitle = customTitle || parsed.title || "";
+    roomState.playbackPosition = 0;
+    roomState.status = parsed.mode === "vimeo" ? "PLAYING" : "PAUSED";
+    roomState.lastUpdatedAt = Date.now();
+    broadcastState("change_embed", actor);
+    if (typeof callback === "function") {
+      callback({ ok: true, mode: parsed.mode, embedUrl: parsed.embedUrl });
+    }
+  });
+
+  socket.on("sync_countdown", () => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    io.emit("sync_countdown", {
+      startAt: Date.now() + 3200,
+      actor
+    });
   });
 
   socket.on("queue_add", async (payload = {}, callback) => {
@@ -471,7 +604,10 @@ io.on("connection", (socket) => {
     const index = Number.isInteger(payload.index) ? payload.index : -1;
     if (index < 0 || index >= roomState.queue.length) return;
     const [item] = roomState.queue.splice(index, 1);
+    roomState.mode = "youtube";
     roomState.videoId = item.videoId;
+    roomState.embedUrl = null;
+    roomState.embedTitle = "";
     roomState.playbackPosition = 0;
     roomState.status = "PLAYING";
     roomState.lastUpdatedAt = Date.now();
@@ -487,8 +623,10 @@ io.on("connection", (socket) => {
   socket.on("video_ended", (payload = {}) => {
     const actor = activeUsers.get(socket.id) || null;
     if (!actor) return;
-    if (payload.videoId !== roomState.videoId) return;
-    if (roomState.queue.length > 0) {
+    if (roomState.mode === "youtube" && payload.videoId !== roomState.videoId) return;
+    if (roomState.mode === "vimeo" && payload.embedUrl !== roomState.embedUrl) return;
+    if (roomState.mode === "embed") return;
+    if (roomState.mode === "youtube" && roomState.queue.length > 0) {
       playNextFromQueue(actor);
     } else {
       roomState.status = "PAUSED";
