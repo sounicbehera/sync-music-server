@@ -30,7 +30,11 @@ const roomState = {
   status: "PAUSED",
   playbackPosition: 0,
   lastUpdatedAt: Date.now(),
-  queue: []
+  queue: [],
+  movieUrl: "",
+  isPlaying: false,
+  currentTime: 0,
+  updatedAt: Date.now()
 };
 
 const activeUsers = new Map();
@@ -51,6 +55,38 @@ function getPresence() {
   };
 }
 
+function getMovieCurrentTime() {
+  if (roomState.isPlaying) {
+    return roomState.currentTime + Math.max(0, (Date.now() - roomState.updatedAt) / 1000);
+  }
+  return roomState.currentTime;
+}
+
+function getMoviePayload(extra = {}) {
+  return {
+    mode: roomState.mode,
+    movieUrl: roomState.movieUrl,
+    isPlaying: roomState.isPlaying,
+    currentTime: roomState.currentTime,
+    updatedAt: roomState.updatedAt,
+    serverTime: Date.now(),
+    ...extra
+  };
+}
+
+function sanitizeHttpUrl(input) {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 function getSyncPayload(extra = {}) {
   return {
     mode: roomState.mode,
@@ -61,6 +97,10 @@ function getSyncPayload(extra = {}) {
     playbackPosition: roomState.playbackPosition,
     lastUpdatedAt: roomState.lastUpdatedAt,
     queue: roomState.queue,
+    movieUrl: roomState.movieUrl,
+    isPlaying: roomState.isPlaying,
+    currentTime: roomState.currentTime,
+    updatedAt: roomState.updatedAt,
     serverTime: Date.now(),
     ...extra
   };
@@ -410,6 +450,7 @@ app.get("/api/ice-servers", (_req, res) => {
 
 io.on("connection", (socket) => {
   socket.emit("sync_state", getSyncPayload());
+  socket.emit("movie:state", getMoviePayload());
   socket.emit("presence", getPresence());
   socket.emit("chat_history", chatHistory);
 
@@ -447,6 +488,7 @@ io.on("connection", (socket) => {
     if (typeof callback === "function") callback(result);
     socket.emit("joined", result);
     socket.emit("sync_state", getSyncPayload());
+    socket.emit("movie:state", getMoviePayload());
     socket.emit("chat_history", chatHistory);
     io.emit("presence", getPresence());
   });
@@ -638,6 +680,82 @@ io.on("connection", (socket) => {
 
   socket.on("request_sync", () => {
     socket.emit("sync_state", getSyncPayload());
+    socket.emit("movie:state", getMoviePayload());
+  });
+
+  socket.on("movie:setMode", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const nextMode = payload.mode === "movie" ? "movie" : "youtube";
+    if (nextMode === "movie") {
+      roomState.playbackPosition = getCurrentPosition();
+      roomState.status = "PAUSED";
+      roomState.lastUpdatedAt = Date.now();
+    } else {
+      roomState.currentTime = getMovieCurrentTime();
+      roomState.isPlaying = false;
+      roomState.updatedAt = Date.now();
+    }
+    roomState.mode = nextMode;
+    broadcastState("mode_change", actor);
+    io.emit("movie:state", getMoviePayload({ action: "mode", actor }));
+  });
+
+  socket.on("movie:setUrl", (payload = {}, callback) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) {
+      if (typeof callback === "function") callback({ ok: false, message: "Join first." });
+      return;
+    }
+    const cleanUrl = sanitizeHttpUrl(payload.movieUrl || payload.url);
+    if (!cleanUrl) {
+      if (typeof callback === "function") {
+        callback({ ok: false, message: "Enter a valid HTTP/HTTPS stream URL." });
+      }
+      return;
+    }
+    roomState.playbackPosition = getCurrentPosition();
+    roomState.status = "PAUSED";
+    roomState.lastUpdatedAt = Date.now();
+    roomState.mode = "movie";
+    roomState.movieUrl = cleanUrl;
+    roomState.isPlaying = false;
+    roomState.currentTime = 0;
+    roomState.updatedAt = Date.now();
+    broadcastState("movie_url", actor);
+    io.emit("movie:state", getMoviePayload({ action: "setUrl", actor }));
+    if (typeof callback === "function") callback({ ok: true, movieUrl: cleanUrl });
+  });
+
+  socket.on("movie:play", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const position = sanitizePosition(payload.currentTime);
+    roomState.mode = "movie";
+    roomState.currentTime = position !== null ? position : getMovieCurrentTime();
+    roomState.isPlaying = true;
+    roomState.updatedAt = Date.now();
+    socket.broadcast.emit("movie:state", getMoviePayload({ action: "play", actor }));
+  });
+
+  socket.on("movie:pause", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const position = sanitizePosition(payload.currentTime);
+    roomState.currentTime = position !== null ? position : getMovieCurrentTime();
+    roomState.isPlaying = false;
+    roomState.updatedAt = Date.now();
+    socket.broadcast.emit("movie:state", getMoviePayload({ action: "pause", actor }));
+  });
+
+  socket.on("movie:seek", (payload = {}) => {
+    const actor = activeUsers.get(socket.id) || null;
+    if (!actor) return;
+    const position = sanitizePosition(payload.currentTime);
+    if (position === null) return;
+    roomState.currentTime = position;
+    roomState.updatedAt = Date.now();
+    socket.broadcast.emit("movie:state", getMoviePayload({ action: "seek", actor }));
   });
 
   socket.on("chat_message", (payload = {}, callback) => {
